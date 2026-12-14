@@ -1,0 +1,206 @@
+# Managed by NeuroForge Nexus. Changes may be replaced during reprovisioning.
+name: NeuroForge Project CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Report build started
+        id: report_start
+        env:
+          CICD_SECRET: ${{ secrets.NEUROFORGE_CICD_SECRET }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          jq -n \
+            --arg workflowName "$WORKFLOW_NAME" \
+            --arg repository "$REPOSITORY" \
+            --arg branch "$BRANCH" \
+            --arg commitSha "$COMMIT_SHA" \
+            --argjson runId "$RUN_ID" \
+            --argjson runAttempt "$RUN_ATTEMPT" \
+            --arg triggerEvent "$TRIGGER_EVENT" \
+            --arg runUrl "$RUN_URL" \
+            --arg startedAt "$STARTED_AT" \
+            '{workflowName:$workflowName,repository:$repository,branch:$branch,commitSha:$commitSha,runId:$runId,runAttempt:$runAttempt,triggerEvent:$triggerEvent,runUrl:$runUrl,startedAt:$startedAt}' > start.json
+          curl --fail-with-body --silent --show-error \
+            --connect-timeout 10 --max-time 30 \
+            -X POST "https://neuro-forge-nexus.onrender.com/api/cicd/builds/start" \
+            -H "Content-Type: application/json" \
+            -H "X-CICD-SECRET: $CICD_SECRET" \
+            --data-binary @start.json
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Detect supported project roots
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          find_roots() {
+            local filename="$1"
+            local candidate
+            local parent
+            local covered
+            local -a candidates=()
+            local -a selected=()
+            mapfile -t candidates < <(
+              find . -maxdepth 8 -type f -name "$filename" \
+                -not -path './.git/*' -not -path '*/node_modules/*' \
+                -not -path '*/target/*' -printf '%h\n' | sort -u
+            )
+            for candidate in "${candidates[@]}"; do
+              covered=false
+              for parent in "${selected[@]}"; do
+                if [[ "$candidate" == "$parent/"* ]]; then
+                  covered=true
+                  break
+                fi
+              done
+              if [ "$covered" = false ]; then
+                selected+=("$candidate")
+              fi
+            done
+            printf '%s\n' "${selected[@]}"
+          }
+          JAVA_DIRS="$(find_roots pom.xml)"
+          NODE_DIRS="$(find_roots package.json)"
+          STATIC_DIRS="$(find_roots index.html)"
+          {
+            echo "java_dirs<<EOF"
+            printf '%s\n' "$JAVA_DIRS"
+            echo "EOF"
+            echo "node_dirs<<EOF"
+            printf '%s\n' "$NODE_DIRS"
+            echo "EOF"
+            echo "static_dirs<<EOF"
+            printf '%s\n' "$STATIC_DIRS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [ -z "$JAVA_DIRS" ] && [ -z "$NODE_DIRS" ] && [ -z "$STATIC_DIRS" ]; then
+            echo "No supported Maven, Node, or static website project root was found."
+            exit 1
+          fi
+
+      - name: Set up Java 21
+        if: steps.detect.outputs.java_dirs != ''
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node.js
+        if: steps.detect.outputs.node_dirs != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build and test Maven projects
+        if: steps.detect.outputs.java_dirs != ''
+        env:
+          JAVA_DIRS: ${{ steps.detect.outputs.java_dirs }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r project_dir; do
+            [ -z "$project_dir" ] && continue
+            echo "Building Maven project in $project_dir"
+            (cd "$project_dir" && mvn --batch-mode --no-transfer-progress verify)
+          done <<< "$JAVA_DIRS"
+
+      - name: Build and test Node projects
+        if: steps.detect.outputs.node_dirs != ''
+        env:
+          NODE_DIRS: ${{ steps.detect.outputs.node_dirs }}
+          CI: 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r project_dir; do
+            [ -z "$project_dir" ] && continue
+            echo "Building Node project in $project_dir"
+            (
+              cd "$project_dir"
+              if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+                npm ci
+              else
+                npm install
+              fi
+              npm run build --if-present
+              npm test --if-present
+            )
+          done <<< "$NODE_DIRS"
+
+      - name: Validate static websites
+        if: steps.detect.outputs.static_dirs != ''
+        env:
+          STATIC_DIRS: ${{ steps.detect.outputs.static_dirs }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r project_dir; do
+            [ -z "$project_dir" ] && continue
+            echo "Validating static website in $project_dir"
+            (
+              cd "$project_dir"
+              test -s index.html
+              if [ -f style.css ]; then test -s style.css; fi
+              if [ -f script.js ]; then
+                test -s script.js
+                node --check script.js
+              fi
+            )
+          done <<< "$STATIC_DIRS"
+
+      - name: Report build completion
+        if: always() && steps.report_start.outcome == 'success'
+        env:
+          CICD_SECRET: ${{ secrets.NEUROFORGE_CICD_SECRET }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ "$JOB_STATUS" = "cancelled" ]; then
+            BUILD_STATUS="CANCELLED"
+          elif [ "$JOB_STATUS" = "success" ]; then
+            BUILD_STATUS="SUCCESS"
+          else
+            BUILD_STATUS="FAILURE"
+          fi
+          COMPLETED_AT="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          ERROR_SUMMARY=""
+          if [ "$BUILD_STATUS" = "FAILURE" ]; then
+            ERROR_SUMMARY="The project's build, tests, or supported-layout validation failed. Inspect the GitHub Actions run for details."
+          fi
+          jq -n \
+            --arg repository "$REPOSITORY" \
+            --argjson runId "$RUN_ID" \
+            --argjson runAttempt "$RUN_ATTEMPT" \
+            --arg status "$BUILD_STATUS" \
+            --arg completedAt "$COMPLETED_AT" \
+            --arg errorSummary "$ERROR_SUMMARY" \
+            '{repository:$repository,runId:$runId,runAttempt:$runAttempt,status:$status,completedAt:$completedAt,errorSummary:$errorSummary}' > complete.json
+          curl --fail-with-body --silent --show-error \
+            --connect-timeout 10 --max-time 30 \
+            -X POST "https://neuro-forge-nexus.onrender.com/api/cicd/builds/complete" \
+            -H "Content-Type: application/json" \
+            -H "X-CICD-SECRET: $CICD_SECRET" \
+            --data-binary @complete.json
