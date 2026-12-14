@@ -169,6 +169,21 @@ jobs:
             )
           done <<< "$STATIC_DIRS"
 
+      - name: SonarQube Cloud code quality analysis
+        if: ${{ vars.SONAR_ENABLED == 'true' }}
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.projectName=${{ github.repository }}
+            -Dsonar.sources=.
+            -Dsonar.exclusions=**/.git/**,**/node_modules/**,**/target/**,**/dist/**
+            -Dsonar.qualitygate.wait=true
+
       - name: Report build completion
         if: always() && steps.report_start.outcome == 'success'
         env:
