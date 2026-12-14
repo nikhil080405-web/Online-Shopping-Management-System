@@ -1,3 +1,4 @@
+
 # Managed by NeuroForge Nexus. Changes may be replaced during reprovisioning.
 name: NeuroForge Project CI
 
@@ -139,9 +140,9 @@ jobs:
             (
               cd "$project_dir"
               if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
-                npm ci
+                npm ci --ignore-scripts
               else
-                npm install
+                npm install --ignore-scripts
               fi
               npm run build --if-present
               npm test --if-present
@@ -171,7 +172,7 @@ jobs:
 
       - name: SonarQube Cloud code quality analysis
         if: ${{ vars.SONAR_ENABLED == 'true' }}
-        uses: SonarSource/sonarqube-scan-action@v5
+        uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6.0.0
         env:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
